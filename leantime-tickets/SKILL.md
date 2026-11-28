@@ -1,208 +1,238 @@
 ---
 name: leantime-tickets
-description: Pull all open tickets from a Leantime project, fetch each ticket's full details (description, comments, subtasks, attached/embedded files, GitHub repo/branch links), and group related tickets together in a local state file. When working a ticket, move it to In Progress; when done, comment the PR/branch link on every ticket it covers and move them to Waiting for Approval. Use when the user wants to see, triage, review, or work on tickets/tasks in a Leantime project or gives a Leantime project URL.
+description: Pull all open tickets from a Leantime project (or a single linked ticket), fetch each ticket's full details (description, comments, subtasks, attached/embedded files, GitHub repo/branch links), and group related tickets in a local state file. When working a ticket, move it to In Progress and comment its branch link; commit and push in small units; when done, post a one-line PR/branch comment on every ticket covered and move them to Waiting for Approval. Use when the user wants to see, triage, or work on Leantime tickets or gives a Leantime project/ticket URL.
 ---
 
 # Leantime Tickets
 
-Fetches the open tickets of one Leantime project through Leantime's JSON-RPC API.
-It saves them, with full details, to a local state file and groups related tickets.
+This skill is **language-agnostic**. It describes Leantime's JSON-RPC API and the workflow to follow.
+Use any HTTP client you have: `curl` (bash), `Invoke-RestMethod` (PowerShell), or Node, Python, Go, and so on.
+Examples are given for bash and PowerShell. Translate them to your own tooling as needed.
 
 ## SECURITY RULES (mandatory, never skip)
 
-1. **Never ask the user to paste their token into the chat, and never accept one if they do.**
-   If a user pastes a token anyway, do NOT use it, do NOT repeat it, and tell them to
-   revoke it in Leantime (Profile → API / Personal Access Tokens) and create a new one.
-2. The token is read **only** from the environment variable `leantime_personal_access_token`.
-   Refer to it only by that name, e.g. `$env:leantime_personal_access_token` / `$leantime_personal_access_token`.
-3. **Never print, echo, log, write to a file, commit, upload, or send the raw token value**
-   anywhere: not in chat, code, state files, commit messages, URLs, or tool arguments.
-   Don't run `echo $env:leantime_personal_access_token` or similar. To check whether it is set,
-   only test whether it exists (the script does this for you).
-4. Send the token only in the `x-api-key` HTTP header, and only to the Leantime host the user gave you.
+1. **Never ask the user to paste their token into the chat, and never use one if they do.** If a user pastes
+   a token, do NOT use it and do NOT repeat it. Tell them to revoke it in Leantime and create a new one.
+2. The token is read **only** from the environment variable `leantime_personal_access_token`. Always refer to
+   it by that name: `$leantime_personal_access_token` (bash) or `$env:leantime_personal_access_token` (PowerShell).
+3. **Never print, echo, log, write to a file, commit, upload, or send the raw token value** anywhere: chat,
+   code, state files, commit messages, URLs, comments, or tool arguments. Don't run `echo $leantime_personal_access_token`
+   or `set -x`, and don't save responses with request headers in them.
+   To check whether the token is set, test only whether it exists:
+   - bash: `[ -n "$leantime_personal_access_token" ] && echo SET || echo NOT SET`
+   - PowerShell: `if ($env:leantime_personal_access_token -or [Environment]::GetEnvironmentVariable("leantime_personal_access_token","User")) {"SET"} else {"NOT SET"}`
+4. Send the token only in the `x-api-key` header, and only to the Leantime host the user gave you.
 
 ## Step 1: Ask for the project (or ticket) URL
 
-Always ask the user first:
+Ask the user first:
 
 > "Please give me the URL of the Leantime project you want to work on
-> (e.g. `https://<your-leantime-host>/projects/showProject/<id>`).
-> If you already know the ticket, you can give me the ticket link instead
-> (e.g. `https://<your-leantime-host>/tickets/showTicket/<id>`)."
+> (e.g. `https://<host>/projects/showProject/<id>`). If you already know the ticket, you can give me the
+> ticket link instead (e.g. `https://<host>/tickets/showTicket/<id>`)."
 
-Don't guess URLs or ids. The script handles both link types:
+Get these from the URL. Never guess them:
+- `BASE`: scheme + host, e.g. `https://leantime.example.com`
+- project id: from `showProject/<id>`
+- ticket id: from `showTicket/<id>`, `showTicketModal=<id>`, or `ticketId=<id>`. The ticket id may appear in
+  the `#` fragment.
 
-- **Project link only (no ticket given):** load every open ticket in that project, group them,
-  then ask which ticket to work on (Step 5, case A).
-- **Direct ticket link:** the script finds the ticket's project, still loads all of that project's
-  open tickets for context, and marks the linked ticket as `focus_ticket_id` (Step 5, case B).
-  A link with both `showProject/<id>` and `showTicket/<id>` works too.
+Cases:
+- **Project link only:** load all open tickets and ask which one to work on (Step 5, case A).
+- **Ticket link:** call `getTicket` and take its `projectId`. Load that project's open tickets for context,
+  then focus on the linked ticket (Step 5, case B). Include the ticket even if it's closed.
 
 ## Step 2: Make sure the token env variable is set
 
-Check with the script (it only reports set or not set). If it isn't set, tell the user to
-create a Personal Access Token in Leantime and set it **themselves in their own terminal**:
+If it isn't set, tell the user to create a Personal Access Token in Leantime (profile → API / Personal Access
+Tokens) and set it **themselves**:
 
-PowerShell (current session only):
-```powershell
-$env:leantime_personal_access_token = Read-Host "Leantime token" -MaskInput
+- PowerShell (persisted; restart the agent/terminal afterwards):
+  ```powershell
+  [Environment]::SetEnvironmentVariable("leantime_personal_access_token", (Read-Host "Leantime token" -MaskInput), "User")
+  ```
+- bash / zsh (add the export to `~/.bashrc` / `~/.zshrc` to keep it):
+  ```bash
+  read -rs -p "Leantime token: " leantime_personal_access_token && export leantime_personal_access_token
+  ```
+
+On Windows, a User-level variable set after your process started isn't in your environment yet. If it's
+missing, load it into your own process without printing it:
+`$env:leantime_personal_access_token = [Environment]::GetEnvironmentVariable("leantime_personal_access_token","User")`.
+
+## Step 3: Calling the API
+
+Every call is an HTTP **POST** to `BASE/api/jsonrpc` with a JSON-RPC 2.0 body:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"<method>","params":{ ... }}
 ```
-PowerShell (persist for the user; open a new terminal afterwards):
-```powershell
-[Environment]::SetEnvironmentVariable("leantime_personal_access_token", (Read-Host "Leantime token" -MaskInput), "User")
-```
-bash / zsh (macOS / Linux):
+
+Headers: `x-api-key: <token from env>`, `Content-Type: application/json`, `Accept: application/json`.
+The answer is in `result`. A JSON-RPC `error` field means the call failed.
+
+**bash**
 ```bash
-read -rs -p "Leantime token: " leantime_personal_access_token && export leantime_personal_access_token
-```
-(Add the export to `~/.bashrc` / `~/.zshrc` to keep it.) Then wait for them to confirm. Never offer to set it for them with the value.
-
-## Step 3: Fetch the tickets
-
-Run the bundled script (Python 3, standard library only):
-
-```
-python "<this-skill-dir>/scripts/leantime_tickets.py" --url "<project URL>" --out ".leantime/project-<id>.json"
+lt() {  # usage: lt '<method>' '<params-json>'
+  curl -sS -X POST "$BASE/api/jsonrpc" \
+    -H "x-api-key: $leantime_personal_access_token" \
+    -H "Content-Type: application/json" -H "Accept: application/json" \
+    --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}"
+}
+lt leantime.rpc.Tickets.Tickets.getAll '{"searchCriteria":{"currentProject":4}}' | jq '.result'
 ```
 
-What the script does:
-- Calls `leantime.rpc.Tickets.Tickets.getStatusLabels` to learn which statuses count as "done".
-- Calls `leantime.rpc.Tickets.Tickets.getAll` with `searchCriteria.currentProject = <id>` and keeps the tickets whose status isn't of type DONE (open).
-- For each open ticket, calls `leantime.rpc.Tickets.Tickets.getTicket` (full details) and
-  `leantime.rpc.Comments.Comments.getComments` (`module: "ticket"`).
-- Groups related tickets (see below) and writes everything to the `--out` JSON file.
-- Prints a short summary to stdout. It never prints the token.
+**PowerShell**
+```powershell
+function Invoke-Lt($Method, $Params) {
+  $body = @{ jsonrpc = "2.0"; id = 1; method = $Method; params = $Params } | ConvertTo-Json -Depth 20
+  (Invoke-RestMethod -Method Post -Uri "$BASE/api/jsonrpc" -ContentType "application/json" `
+     -Headers @{ "x-api-key" = $env:leantime_personal_access_token; Accept = "application/json" } -Body $body).result
+}
+Invoke-Lt "leantime.rpc.Tickets.Tickets.getAll" @{ searchCriteria = @{ currentProject = 4 } }
+```
 
-Options: `--include-done` keeps closed tickets too. `--no-details` skips the per-ticket calls (faster).
+### Methods used
 
-## Step 4: How tickets are grouped
+| Purpose | Method | Params |
+|---|---|---|
+| Status labels (find which are "done") | `leantime.rpc.Tickets.Tickets.getStatusLabels` | `{"projectId": P}` |
+| All tickets in project | `leantime.rpc.Tickets.Tickets.getAll` | `{"searchCriteria": {"currentProject": P}}` |
+| One ticket, full details | `leantime.rpc.Tickets.Tickets.getTicket` | `{"id": T}` |
+| Ticket comments | `leantime.rpc.Comments.Comments.getComments` | `{"module": "ticket", "entityId": T}` |
+| Attached files | `leantime.rpc.Files.Files.getFilesByModule` | `{"module": "ticket", "entityId": T}` |
+| Add comment | `leantime.rpc.Comments.Comments.addComment` | `{"values": {"text": "...", "father": 0}, "module": "ticket", "entityId": T}` |
+| Change status | `leantime.rpc.Tickets.Tickets.patch` | `{"id": T, "params": {"status": "<status key>"}}` |
 
-Each ticket goes into **one** group, in this order of priority:
-1. **Parent/subtask:** tickets sharing a `dependingTicketId` (parent) are grouped under that parent.
-2. **Milestone:** tickets with the same `milestoneid`.
-3. **Shared tags:** tickets sharing at least one tag.
-4. **Title similarity:** tickets whose titles share 2 or more meaningful keywords.
-5. Anything left goes into `ungrouped`.
+Method names differ slightly between Leantime versions. If you get `Method not found`, try the obvious
+variants (`addComments`; `updateTicket` with the full ticket plus the new `status`). If none work,
+report the exact error to the user.
 
-After the script runs, read the state file, check the groups, and tell the user about them.
-You may refine them with your own judgment, e.g. merging groups that are clearly the same feature.
-If you do, update the state file's `groups` and set `"refined_by_agent": true`.
+**"Open" tickets:** `getStatusLabels` returns `{ "<key>": {"name": "...", "statusType": "NEW|INPROGRESS|DONE"} }`.
+A ticket is open when its `status` key's `statusType` isn't `DONE`. If there are no labels, key `0` = Done by
+default. Leave out items whose `type` is `milestone`.
+
+**Status keys for moves:** take them from `getStatusLabels`, matching by name (case-insensitive):
+- In Progress: "In Progress" / "Doing" / "Working"
+- Waiting for Approval: "Waiting for Approval" / "Awaiting Approval" / "In Review" / "Review"
+
+If nothing matches, show the user the labels and ask.
+
+### TLS errors
+If your client reports a certificate error (e.g. `CERTIFICATE_VERIFY_FAILED`) but a browser or `curl` works, the
+server is probably sending an incomplete certificate chain. Tell the user. The right fix is on the server
+(serve the full chain, e.g. `fullchain.pem`). **Never turn off certificate verification** (`-k`, `verify=False`,
+`-SkipCertificateCheck`, etc.).
+
+## Step 4: Build local state and group tickets
+
+For each open ticket, fetch `getTicket` and `getComments`. Save everything to `.leantime/project-<id>.json`
+(add `.leantime/` to `.gitignore`), for example:
+
+```json
+{ "base_url": "...", "project_id": 4, "fetched_at": "<ISO time>", "focus_ticket_id": null,
+  "groups": [ {"reason": "parent|milestone|tag|title_similarity", "key": "...", "ticket_ids": ["12","15"]} ],
+  "ungrouped": ["20"],
+  "tickets": { "12": { "...ticket fields...", "comments": [], "status_label": "In Progress",
+                       "github_refs": {"links": [], "branch_mentions": []} } } }
+```
+
+**Grouping:** each ticket goes into one group. Check these in order:
+1. **Parent/subtask:** same `dependingTicketId` (group with the parent if it's open).
+2. **Milestone:** same `milestoneid` (non-zero).
+3. **Shared tag:** at least one shared value in the comma-separated `tags` field.
+4. **Title similarity:** 2+ shared meaningful words in `headline` (ignore stop words like fix/add/the/bug).
+5. Anything else goes in `ungrouped`.
+
+Then use your own judgment to merge groups that are clearly the same feature.
+
+**GitHub refs:** scan each ticket's `description` and every comment `text` for:
+- `https://github.com/<owner>/<repo>/tree/<branch>`: repo plus **branch** (the branch may contain `/`)
+- `https://github.com/<owner>/<repo>/pull/<n>`: an existing PR
+- `https://github.com/<owner>/<repo>`: repo only
+- plain text like `branch: <name>` or `branch name <name>`
+
+Record them in `github_refs`.
 
 ## Step 5: Report and confirm the ticket (mandatory)
 
-**Case B: the user gave a ticket link** (`focus_ticket_id` is set in the state file):
-> ✅ Leantime project **<id>** loaded (<N> open tickets). You linked ticket
-> **#<id> <headline>** (<status_label>). It's in group **<group>** with: #.., #...
->
-> <short summary: description, subtasks, latest comments>
->
-> **Shall I work on #<id>, or would you like a different ticket?**
-
-Wait for confirmation before you start.
-
-**Case A: the user gave only a project link.** Tell the user the tickets have been loaded,
-then ask which ticket they want to work on. Use this format:
-
+**Case A: the user gave only a project link:**
 > ✅ Leantime project **<id>** loaded: **<N> open tickets** in **<G> groups**, saved to `<state file>`.
 >
 > **Group: <reason/key>**
 > - #<id> <headline> (<status_label>, <priority>, assigned: <editorFirstname>)
-> - ...
 >
 > **Ungrouped**
 > - #<id> <headline>
 >
 > **Which ticket would you like to work on?** (reply with the ticket # or a group name)
 
-Then wait for the user to answer. Don't start working on any ticket until they pick one.
-When they pick one, show its full details from the state file (description, subtasks,
-comments) before you continue.
+**Case B: the user gave a ticket link:**
+> ✅ Leantime project **<id>** loaded (<N> open tickets). You linked **#<id> <headline>** (<status>),
+> group **<group>** with #.., #... <short summary of description, subtasks, latest comments>
+>
+> **Shall I work on #<id>, or would you like a different ticket?**
+
+Wait for the user's answer. Don't start work until they pick or confirm a ticket.
 
 ## Step 6: Working on a ticket
 
-All write actions use `scripts/leantime_actions.py`. Pass the same project or ticket URL the user gave you,
-because the Leantime host is taken from it.
+### 6a. Pull every related file
+- **Embedded:** every `src=`/`href=` in the description and comments that is an image
+  (`png|jpe?g|gif|webp|svg|bmp`) or a Leantime file URL (`/files/...`). Resolve relative URLs against `BASE`.
+- **Attached:** for each item from `getFilesByModule`, download
+  `BASE/files/get?module=ticket&encName=<encName>&ext=<extension>&realName=<realName>` (URL-encode the values).
+- Download with the `x-api-key` header **only for URLs on the Leantime host**. Never send it to other hosts.
+  e.g. `curl -sSf -H "x-api-key: $leantime_personal_access_token" -o "<file>" "<url>"`
+- Save into `.leantime/files/ticket-<id>/`. If you get an HTML page back instead of a file, the download
+  failed (usually a login page). Tell the user which files failed.
+- **Open and look at every downloaded image.** They often show the bug or the expected design.
 
-### 6a. Move the ticket to "In Progress" as soon as you start
-```
-python "<this-skill-dir>/scripts/leantime_actions.py" status --url "<URL>" --ticket <id> --to in-progress
-```
-> **⚠️ MANDATORY, IMMEDIATELY:** as soon as a ticket is moved to In Progress (once the branch is known,
-> see 6c), you **must** add a one-line comment to that ticket with the branch tree link. Do it before
-> you write any code:
-> ```
-> python "<this-skill-dir>/scripts/leantime_actions.py" comment --url "<URL>" --ticket <id> --text "In progress on https://github.com/<owner>/<repo>/tree/<branch>"
-> ```
-> Do this for **every** ticket you move to In Progress. Never skip it.
-Status names are matched against the project's own labels. If no label matches, run
-`leantime_actions.py labels --url "<URL>" --project <pid>` and choose the right one with the user.
+### 6b. Find the repo and branch the fix belongs in
+Use `github_refs` from the ticket, its parent, and the tickets in its group.
+- A `/tree/<branch>` link gives the branch to work on: check it out, or base your branch on it, and open
+  the PR against it. Never assume `main`.
+- If there are several repos or branches, or none, **ask the user**.
 
-### 6b. Pull every file related to the ticket
-```
-python "<this-skill-dir>/scripts/leantime_actions.py" files --url "<URL>" --ticket <id>
-```
-This downloads the images and file links embedded in the description and comments, plus files attached to
-the ticket, into `.leantime/files/ticket-<id>/` (with a `manifest.json`). **Open and look at every
-downloaded image or screenshot**: they often show the bug or the expected design. Tell the user about
-any file that failed to download (e.g. it needed a browser login).
+### 6c. Move to "In Progress" and IMMEDIATELY comment the branch (MANDATORY)
+1. Patch the ticket's status to the In Progress key.
+2. **Right away, before writing any code,** add a one-line comment with the branch tree link:
+   `In progress on https://github.com/<owner>/<repo>/tree/<branch>`
 
-### 6c. Find the GitHub repo and branch the fix belongs in
-Before you change any code, check the ticket's **description and all comments** for GitHub links or branch
-names. The fetch script already collects them in `tickets[<id>].github_refs` in the state file:
-- `links[].repo`: `owner/repo`
-- `links[].branch`: taken from `/tree/<branch>` links, e.g.
-  `https://github.com/<owner>/<repo>/tree/tisao-changes` means repo `<owner>/<repo>`, **branch `tisao-changes`**
-- `links[].pr`: an existing PR number
-- `branch_mentions`: plain-text mentions such as "branch: develop"
+Do this for **every** ticket you move to In Progress. Never skip it.
 
-Rules:
-- If a branch is given, do the work on **that branch** (check it out or base your branch on it, and open the PR
-  against it). Never assume `main`.
-- If the ticket mentions several repos or branches, or none, **ask the user** which one to use.
-- Also read the parent ticket and the related tickets in the same group for links.
+### 6d. Commit and push continuously (MANDATORY)
+- **Commit and push as soon as a change makes sense as a complete unit.** Don't wait for unit tests or for
+  the ticket to be finished. Example: you search-and-replace to add a `data-uri` attribute to every `<a>`
+  tag. The moment the replacement is in place, **before testing it**, commit and push:
+  `git add -A && git commit -m "Add data-uri attribute to all a tags" && git push`
+- Every commit message is a **single short line** (imperative, no body).
+- Push to the ticket's branch, so progress always shows at the `.../tree/<branch>` link.
+- Keep commits small: one logical change each. Fixes found while testing get their own commits.
+- Never commit secrets, `.env` files, or `.leantime/`.
 
-### 6c-bis. Commit and push continuously (MANDATORY)
-- **Commit and push as soon as a change makes sense as a complete unit.** Don't wait for unit tests or
-  for the whole ticket to be finished.
-  Example: you search-and-replace to add a `data-uri` attribute to every `<a>` tag. The moment the
-  replacement is in place, **before testing it**, commit and push:
-  ```
-  git add -A && git commit -m "Add data-uri attribute to all a tags" && git push
-  ```
-- Every commit message is a **single line**, short and in the imperative (no body, no bullet lists).
-- Push to the ticket's branch from 6c, so progress is always visible at the `.../tree/<branch>` link.
-- Keep units small: one logical change per commit. Fixes found while testing later get their own commits.
-- Never commit secrets, `.env` files, or the `.leantime/` folder.
-
-### 6d. When the work is done (e.g. you opened a PR or pushed a branch)
-1. Add a comment to **every ticket the work covers** (the main ticket, plus any related or grouped tickets the
-   same change fixes). **The comment must be ONE short sentence on a single line.** No summaries,
-   no bullet lists, no multi-line text:
-   ```
-   python "<this-skill-dir>/scripts/leantime_actions.py" comment --url "<URL>" --ticket <id> --text "Done in PR <PR link> on https://github.com/<owner>/<repo>/tree/<branch>"
-   ```
-   If there's no PR: `"Done on https://github.com/<owner>/<repo>/tree/<branch>"`.
-   Never put the token or any secret in a comment.
-2. Move each of those tickets to **"Waiting for Approval"**:
-   ```
-   python "<this-skill-dir>/scripts/leantime_actions.py" status --url "<URL>" --ticket <id> --to waiting-for-approval
-   ```
+### 6e. When the work is done
+1. Comment on **every ticket the work covers** (the main ticket plus any related tickets the same change
+   fixes). **The comment must be ONE short sentence on a single line (max ~300 characters).** No summaries,
+   no lists, no line breaks:
+   - `Done in PR <PR link> on https://github.com/<owner>/<repo>/tree/<branch>`
+   - with no PR: `Done on https://github.com/<owner>/<repo>/tree/<branch>`
+2. Move each of those tickets to **Waiting for Approval**.
 3. Tell the user which tickets were commented on and moved, with the links.
 
-Only comment on and move tickets you actually worked on. Before you post comments or move tickets you
-weren't explicitly asked to touch (e.g. related tickets), list them and get the user's OK.
+Before commenting on or moving related tickets you weren't explicitly asked to touch, list them and get the
+user's OK. Never put the token or any secret in a comment.
 
 ## Step 7: Working from local state
 
-- Use the local state file as your source of truth for the session. Don't refetch for every question.
-- Re-run the script when the user asks to refresh, or before acting on stale data (check `fetched_at`).
-- Add `.leantime/` to `.gitignore`. Ticket data may be private.
-- The only ticket writes this skill allows are the ones in Step 6: status moves to In Progress or
-  Waiting for Approval, and "worked on" comments. Never close or delete tickets, and never edit their
-  content, unless the user explicitly asks.
+- Use the state file as your source of truth for the session. Re-fetch when the user asks, or when `fetched_at`
+  is stale before you act.
+- The only ticket writes this skill allows are the ones in Step 6: status moves to In Progress or Waiting for
+  Approval, and one-line comments. Never close or delete tickets, and never edit their content, unless the
+  user explicitly asks.
 
 ## Troubleshooting
 
-- `401` / "Not authorized": the token is wrong or expired. Ask the user to create a new one and re-set the env var.
-- `Method not found`: the Leantime version may name methods differently. Report the exact error to the user.
-- Empty result: check the project id and that the token's user has access to that project.
+- `401` / not authorized: the token is wrong or expired. Ask the user to create a new one and re-set the env var.
+- Empty results: check the project id and that the token's user can access the project.
+- `Method not found`: see the method variants in Step 3.
